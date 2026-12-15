@@ -14,12 +14,25 @@ exe="$build/zephyr/zephyr.exe"
 out=$(mktemp -d)
 cc -shared -fPIC -O2 -Wall -o "$out/drop.so" "$here/drop.c" -ldl
 cd "$out"
-# The simulator runs until the timeout stops it (exit 137); any other exit is an error.
-status=0
-DROP_START_S=$start DROP_END_S=$end LD_PRELOAD="$out/drop.so" \
-	timeout -s KILL "$total" "$exe" >"$out/sim.log" 2>&1 || status=$?
-grep -v -i psk "$out/sim.log"
-if [ "$status" -ne 0 ] && [ "$status" -ne 137 ]; then
-	echo "simulator exited with status $status" >&2
-	exit "$status"
+# Run the simulator in the background and stop it ourselves after TOTAL_S seconds, so a crash
+# or an early exit can be told apart from the planned stop.
+DROP_START_S=$start DROP_END_S=$end LD_PRELOAD="$out/drop.so" "$exe" >"$out/sim.log" 2>&1 &
+pid=$!
+elapsed=0
+while [ "$elapsed" -lt "$total" ] && kill -0 "$pid" 2>/dev/null; do
+	sleep 1
+	elapsed=$((elapsed + 1))
+done
+stopped_by_us=0
+if kill -0 "$pid" 2>/dev/null; then
+	kill -KILL "$pid"
+	stopped_by_us=1
 fi
+status=0
+wait "$pid" || status=$?
+grep -v -i psk "$out/sim.log" || true
+if [ "$stopped_by_us" -eq 1 ]; then
+	exit 0
+fi
+echo "simulator exited on its own after ${elapsed}s with status $status" >&2
+exit $((status == 0 ? 1 : status))

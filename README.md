@@ -13,11 +13,15 @@ counter advances with line speed. Swap `sensor_sim_read()` for real drivers on h
 - Takes a reading every `SAMPLE_INTERVAL_S` seconds (default 5) on a fixed schedule and streams
   it to Golioth on the `sensor` path as CBOR: `boot`, `seq`, `age_ms`, `temp`, `pressure`, `pulses`,
   `dropped`, `queued`. Sending runs in its own thread, so a slow or dead link never delays a
-  reading.
+  reading. Each reading is due one interval after the previous one
+  was due, so normal loop work does not add drift. If a cycle overruns, the schedule restarts from
+  that moment and the missed readings are not taken afterwards.
 - Keeps up to 64 readings in a store-and-forward queue while it is offline. A reading leaves the
   queue only after Golioth acknowledges it. When the queue is full the oldest reading is dropped
-  and counted, and `seq` is never reused, so gaps are visible in the cloud data.
-- Delivery is at least once. Each send carries an ID, and a reply is accepted only for the send
+  and counted, and `seq` only increases within one boot (it is 32-bit, wraps after 2^32
+  readings and restarts at 0 on every boot), so gaps are visible in the cloud data.
+- Delivery is at least once for readings that are still in the queue when the link comes back;
+  readings dropped by overflow, or lost in RAM on a reset, are not delivered. Each send carries an ID, and a reply is accepted only for the send
   being waited for; a late reply to a send that already timed out is logged and ignored. The
   reading is then sent again, so the cloud can receive it twice. `boot` is a random 32-bit value
   drawn at each start (on native_sim the entropy source is seeded from `/dev/urandom` through

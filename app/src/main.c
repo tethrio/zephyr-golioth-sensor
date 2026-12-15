@@ -85,7 +85,7 @@ static enum golioth_rpc_status on_status(zcbor_state_t *params, zcbor_state_t *d
 static void on_sent(struct golioth_client *c, enum golioth_status status,
 		    const struct golioth_coap_rsp_code *rsp, const char *path, void *arg)
 {
-	if ((atomic_val_t)(uintptr_t)arg != atomic_get(&send_gen)) {
+	if ((uint32_t)(uintptr_t)arg != (uint32_t)atomic_get(&send_gen)) {
 		LOG_WRN("Ignoring a late reply to an earlier send");
 		return;
 	}
@@ -141,7 +141,8 @@ static void flush_queue(void)
 			continue;
 		}
 
-		atomic_val_t gen = atomic_inc(&send_gen) + 1;
+		/* Unsigned arithmetic: the ID wraps after 2^32 sends instead of overflowing. */
+		uint32_t gen = (uint32_t)atomic_inc(&send_gen) + 1u;
 
 		k_sem_reset(&send_done);
 		enum golioth_status err = golioth_stream_set(client, "sensor",
