@@ -40,7 +40,7 @@ Linux with Python 3.10 or newer, CMake, Ninja, `dtc` and GCC.
 mkdir golioth-sensor-ws && cd golioth-sensor-ws
 python3 -m venv .venv && . .venv/bin/activate && pip install west
 west init -m https://github.com/tethrio/zephyr-golioth-sensor .
-west config manifest.project-filter -- '-.*,+zephyr,+mbedtls,+zcbor,+picolibc,+cmsis,+cmsis_6,+hal_stm32'
+west config manifest.project-filter -- '-.*,+golioth-firmware-sdk,+zephyr,+mbedtls,+zcbor,+picolibc,+cmsis,+cmsis_6,+hal_stm32'
 west update --narrow -o=--depth=1
 pip install -r zephyr/scripts/requirements-base.txt
 
