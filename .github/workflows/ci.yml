@@ -15,6 +15,7 @@ jobs:
         with:
           app-path: zephyr-golioth-sensor
           toolchains: arm-zephyr-eabi
+          sdk-version: 0.17.4
           west-project-filter: -.*,+zephyr,+mbedtls,+zcbor,+picolibc,+cmsis,+cmsis_6,+hal_stm32
       - name: Unit tests on native_sim
         working-directory: zephyr-golioth-sensor
