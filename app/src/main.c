@@ -30,6 +30,7 @@ static atomic_t sample_interval_s = ATOMIC_INIT(CONFIG_APP_SAMPLE_INTERVAL_S);
 static atomic_t reset_requested;
 static K_SEM_DEFINE(send_done, 0, 1);
 static K_SEM_DEFINE(send_wake, 0, 1);
+static K_SEM_DEFINE(app_ready, 0, 1);
 static enum golioth_status send_status;
 /* ID of the send currently waited for. A completion with any other ID is a late reply to an
  * earlier send that already timed out, and is ignored. */
@@ -63,7 +64,10 @@ static enum golioth_rpc_status on_reset_pulses(zcbor_state_t *params, zcbor_stat
 
 static enum golioth_rpc_status on_status(zcbor_state_t *params, zcbor_state_t *detail, void *arg)
 {
-	k_mutex_lock(&state_lock, K_FOREVER);
+	/* Runs on the Golioth client thread: never wait long for the sender. */
+	if (k_mutex_lock(&state_lock, K_MSEC(100)) != 0) {
+		return GOLIOTH_RPC_UNAVAILABLE;
+	}
 	uint32_t queued = sample_queue_count(&queue);
 	uint32_t dropped = queue.dropped;
 	uint32_t next_seq = queue.next_seq;
@@ -92,31 +96,48 @@ static void on_sent(struct golioth_client *c, enum golioth_status status,
 /* Sends queued readings oldest first. A reading leaves the queue only after the cloud has
  * acknowledged it, so a disconnect mid-send keeps it for the next attempt.
  */
+/* Removes the head only if it is still the reading with this seq. The head changes when the
+ * queue overflows while the lock is not held. */
+static void pop_if_head(uint32_t seq)
+{
+	k_mutex_lock(&state_lock, K_FOREVER);
+	const struct sample *head = sample_queue_peek(&queue);
+
+	if (head && head->seq == seq) {
+		sample_queue_pop(&queue);
+	}
+	k_mutex_unlock(&state_lock);
+}
+
 static void flush_queue(void)
 {
 	uint8_t buf[RECORD_MAX_LEN];
 
 	while (golioth_client_is_connected(client)) {
-		k_mutex_lock(&state_lock, K_FOREVER);
-		const struct sample *s = sample_queue_peek(&queue);
-		size_t len = 0;
-		uint32_t seq = 0;
+		/* Copy the head and the counters under the lock, encode outside it. */
+		struct sample s;
+		uint32_t dropped, queued;
+		bool have;
 
-		if (s) {
-			seq = s->seq;
-			len = record_encode(s, boot_id, k_uptime_get(), queue.dropped,
-					    sample_queue_count(&queue), buf, sizeof(buf));
+		k_mutex_lock(&state_lock, K_FOREVER);
+		const struct sample *head = sample_queue_peek(&queue);
+		have = head != NULL;
+		if (have) {
+			s = *head;
+			dropped = queue.dropped;
+			queued = sample_queue_count(&queue);
 		}
 		k_mutex_unlock(&state_lock);
 
-		if (!s) {
+		if (!have) {
 			return;
 		}
+
+		size_t len = record_encode(&s, boot_id, k_uptime_get(), dropped, queued, buf,
+					   sizeof(buf));
 		if (len == 0) {
-			LOG_ERR("Encoding failed for seq %u, dropping it", seq);
-			k_mutex_lock(&state_lock, K_FOREVER);
-			sample_queue_pop(&queue);
-			k_mutex_unlock(&state_lock);
+			LOG_ERR("Encoding failed for seq %u, dropping it", s.seq);
+			pop_if_head(s.seq);
 			continue;
 		}
 
@@ -129,28 +150,23 @@ static void flush_queue(void)
 		if (err != GOLIOTH_OK ||
 		    k_sem_take(&send_done, K_MSEC(SEND_TIMEOUT_MS)) != 0 ||
 		    send_status != GOLIOTH_OK) {
-			LOG_WRN("Send of seq %u failed, keeping it queued", seq);
+			LOG_WRN("Send of seq %u failed, keeping it queued", s.seq);
 			return;
 		}
 
-		k_mutex_lock(&state_lock, K_FOREVER);
-		const struct sample *head = sample_queue_peek(&queue);
-		/* The head can change if the queue overflowed while we were sending. */
-		if (head && head->seq == seq) {
-			sample_queue_pop(&queue);
-		}
-		k_mutex_unlock(&state_lock);
+		pop_if_head(s.seq);
 	}
 }
 
 /* Sending runs in its own thread so a slow or dead link never delays sampling. */
 static void sender_thread(void *a, void *b, void *c)
 {
+	/* main() gives app_ready after the client and the queue are set up, which also makes
+	 * those writes visible to this thread. */
+	k_sem_take(&app_ready, K_FOREVER);
 	while (true) {
 		k_sem_take(&send_wake, K_SECONDS(1));
-		if (client) {
-			flush_queue();
-		}
+		flush_queue();
 	}
 }
 
@@ -187,6 +203,8 @@ int main(void)
 	    golioth_rpc_register(rpc, "status", on_status, NULL) != GOLIOTH_OK) {
 		LOG_ERR("Could not register the RPC handlers");
 	}
+
+	k_sem_give(&app_ready);
 
 	int64_t last_ms = k_uptime_get();
 	int64_t next_ms = last_ms;

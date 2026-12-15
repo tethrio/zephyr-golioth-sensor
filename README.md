@@ -19,9 +19,12 @@ counter advances with line speed. Swap `sensor_sim_read()` for real drivers on h
   and counted, and `seq` is never reused, so gaps are visible in the cloud data.
 - Delivery is at least once. Each send carries an ID, and a reply is accepted only for the send
   being waited for; a late reply to a send that already timed out is logged and ignored. The
-  reading is then sent again, so the cloud can receive it twice. `boot` is random per start-up,
-  so (`boot`, `seq`) identifies a reading even across resets and can be used to drop duplicates.
-- `age_ms` is how old the reading was when it was sent, so readings delivered after an outage
+  reading is then sent again, so the cloud can receive it twice. `boot` is a random 32-bit value
+  drawn at each start (on native_sim the entropy source is seeded from `/dev/urandom` through
+  `app/boards/native_sim*.conf`), so per device (`boot`, `seq`) identifies a reading across
+  resets and can be used to drop duplicates. Two starts can draw the same 32-bit value, with a
+  probability of about one in four billion per pair.
+- `age_ms` is how old the reading was when its record was encoded for sending, so readings delivered after an outage
   keep their real time.
 - Golioth Settings: `SAMPLE_INTERVAL_S` (1 to 3600) changes the interval from the console.
 - Golioth RPC: `reset_pulses` clears the pulse counter; `status` returns the queue depth, drop
@@ -85,15 +88,17 @@ Without credentials it still runs, and you can watch the queue fill up:
 
 ```
 <inf> line_sensor: seq 0 temp 24.921 C pressure 101298 Pa pulses 0 queued 1
-<inf> line_sensor: seq 1 temp 24.966 C pressure 101266 Pa pulses 601 queued 2
-<inf> line_sensor: seq 2 temp 24.882 C pressure 101242 Pa pulses 1202 queued 3
+<inf> line_sensor: seq 1 temp 24.966 C pressure 101266 Pa pulses 600 queued 2
+<inf> line_sensor: seq 2 temp 24.882 C pressure 101242 Pa pulses 1200 queued 3
 ```
 
 ## Outage test
 
 `tests/outage/run.sh` runs the native_sim build against Golioth and drops every outgoing CoAP
 datagram for a time window, using a small `LD_PRELOAD` library. The sends still report success, as
-on a link that fails beyond the first hop.
+on a link that fails beyond the first hop. The window is measured with the host's monotonic clock
+from the moment the library loads, so it includes start-up time. The script exits non-zero if the
+simulator fails for any reason other than the timeout that ends the run.
 
 ```sh
 tests/outage/run.sh build/native_sim 30 60 100   # drop from 30 s to 60 s, stop at 100 s

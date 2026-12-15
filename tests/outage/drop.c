@@ -2,7 +2,8 @@
 /* LD_PRELOAD fault injector: between DROP_START_S and DROP_END_S seconds after load, every
  * outgoing UDP datagram to port 5684 (CoAP over DTLS) is dropped while the send still reports
  * success, as on a link that fails beyond the first hop. Incoming traffic is left alone: with
- * nothing sent, the server has nothing to answer. */
+ * nothing sent, the server has nothing to answer. Time is measured with CLOCK_MONOTONIC from
+ * the moment the library is loaded. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <netinet/in.h>
@@ -33,8 +34,14 @@ static int is_coap(int fd)
 }
 static int is_coap_to(int fd, const struct sockaddr *to)
 {
-	if (to && to->sa_family == AF_INET) return ntohs(((const struct sockaddr_in *)to)->sin_port) == 5684;
-	return is_coap(fd);
+	int type;
+	socklen_t tl = sizeof type;
+
+	if (!to) return is_coap(fd);
+	if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) || type != SOCK_DGRAM) return 0;
+	if (to->sa_family == AF_INET) return ntohs(((const struct sockaddr_in *)to)->sin_port) == 5684;
+	if (to->sa_family == AF_INET6) return ntohs(((const struct sockaddr_in6 *)to)->sin6_port) == 5684;
+	return 0;
 }
 ssize_t send(int fd, const void *b, size_t n, int f)
 {
