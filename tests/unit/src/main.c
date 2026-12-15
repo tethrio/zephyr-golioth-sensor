@@ -140,7 +140,7 @@ ZTEST(record, test_round_trip)
 		.pulses = 4000000000u,
 	};
 	uint8_t buf[RECORD_MAX_LEN];
-	size_t len = record_encode(&s, 70000, 3, 9, buf, sizeof(buf));
+	size_t len = record_encode(&s, 0xCAFE0001u, 70000, 3, 9, buf, sizeof(buf));
 
 	zassert_true(len > 0 && len <= sizeof(buf));
 
@@ -152,6 +152,9 @@ ZTEST(record, test_round_trip)
 	float f;
 
 	zassert_true(zcbor_map_start_decode(zsd));
+	zassert_true(zcbor_tstr_decode(zsd, &key) && zcbor_uint32_decode(zsd, &u32));
+	zassert_mem_equal(key.value, "boot", 4);
+	zassert_equal(u32, 0xCAFE0001u);
 	zassert_true(zcbor_tstr_decode(zsd, &key) && zcbor_uint32_decode(zsd, &u32));
 	zassert_mem_equal(key.value, "seq", 3);
 	zassert_equal(u32, 1234);
@@ -179,10 +182,28 @@ ZTEST(record, test_small_buffer_and_clock)
 	struct sample s = {.uptime_ms = 5000};
 	uint8_t buf[RECORD_MAX_LEN];
 
-	zassert_equal(record_encode(&s, 6000, 0, 0, buf, 10), 0);
+	zassert_equal(record_encode(&s, 1, 6000, 0, 0, buf, 10), 0);
 	/* a reading stamped after "now" reports age 0, not a negative age */
-	size_t len = record_encode(&s, 1000, 0, 0, buf, sizeof(buf));
+	size_t len = record_encode(&s, 1, 1000, 0, 0, buf, sizeof(buf));
 	zassert_true(len > 0);
+}
+
+ZTEST(record, test_worst_case_fits)
+{
+	/* Largest CBOR encoding of every field must fit RECORD_MAX_LEN. */
+	struct sample s = {
+		.seq = UINT32_MAX,
+		.uptime_ms = INT64_MIN / 2,
+		.temp_mc = INT32_MIN,
+		.pressure_pa = INT32_MIN,
+		.pulses = UINT32_MAX,
+	};
+	uint8_t buf[RECORD_MAX_LEN];
+	size_t len = record_encode(&s, UINT32_MAX, INT64_MAX / 2, UINT32_MAX, UINT32_MAX, buf,
+				   sizeof(buf));
+
+	zassert_true(len > 0, "worst case does not fit %d bytes", RECORD_MAX_LEN);
+	TC_PRINT("worst-case record: %zu of %d bytes\n", len, RECORD_MAX_LEN);
 }
 
 ZTEST_SUITE(record, NULL, NULL, NULL, NULL, NULL);

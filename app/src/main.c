@@ -10,6 +10,7 @@ LOG_MODULE_REGISTER(line_sensor, LOG_LEVEL_INF);
 #include <samples/common/net_connect.h>
 #include <samples/common/sample_credentials.h>
 #include <zcbor_encode.h>
+#include <zephyr/random/random.h>
 
 #include "record.h"
 #include "sample_queue.h"
@@ -30,6 +31,10 @@ static atomic_t reset_requested;
 static K_SEM_DEFINE(send_done, 0, 1);
 static K_SEM_DEFINE(send_wake, 0, 1);
 static enum golioth_status send_status;
+/* ID of the send currently waited for. A completion with any other ID is a late reply to an
+ * earlier send that already timed out, and is ignored. */
+static atomic_t send_gen;
+static uint32_t boot_id;
 
 static void on_client_event(struct golioth_client *c, enum golioth_client_event event, void *arg)
 {
@@ -76,6 +81,10 @@ static enum golioth_rpc_status on_status(zcbor_state_t *params, zcbor_state_t *d
 static void on_sent(struct golioth_client *c, enum golioth_status status,
 		    const struct golioth_coap_rsp_code *rsp, const char *path, void *arg)
 {
+	if ((atomic_val_t)(uintptr_t)arg != atomic_get(&send_gen)) {
+		LOG_WRN("Ignoring a late reply to an earlier send");
+		return;
+	}
 	send_status = status;
 	k_sem_give(&send_done);
 }
@@ -95,7 +104,7 @@ static void flush_queue(void)
 
 		if (s) {
 			seq = s->seq;
-			len = record_encode(s, k_uptime_get(), queue.dropped,
+			len = record_encode(s, boot_id, k_uptime_get(), queue.dropped,
 					    sample_queue_count(&queue), buf, sizeof(buf));
 		}
 		k_mutex_unlock(&state_lock);
@@ -111,10 +120,12 @@ static void flush_queue(void)
 			continue;
 		}
 
+		atomic_val_t gen = atomic_inc(&send_gen) + 1;
+
 		k_sem_reset(&send_done);
 		enum golioth_status err = golioth_stream_set(client, "sensor",
 							      GOLIOTH_CONTENT_TYPE_CBOR, buf, len,
-							      on_sent, NULL);
+							      on_sent, (void *)(uintptr_t)gen);
 		if (err != GOLIOTH_OK ||
 		    k_sem_take(&send_done, K_MSEC(SEND_TIMEOUT_MS)) != 0 ||
 		    send_status != GOLIOTH_OK) {
@@ -149,22 +160,33 @@ int main(void)
 {
 	LOG_INF("Line sensor starting, queue depth %d", CONFIG_APP_QUEUE_DEPTH);
 
+	boot_id = sys_rand32_get();
+	LOG_INF("Boot ID %08x", boot_id);
 	sensor_sim_init(&sensor, CONFIG_APP_SIM_SEED);
 	sample_queue_init(&queue, queue_buf, ARRAY_SIZE(queue_buf));
 
 	net_connect();
 
 	client = golioth_client_create(golioth_sample_credentials_get());
+	if (!client) {
+		LOG_ERR("Could not create the Golioth client");
+		return -ENOMEM;
+	}
 	golioth_client_register_event_callback(client, on_client_event, NULL);
 
 	struct golioth_settings *settings = golioth_settings_init(client);
-	golioth_settings_register_int_with_range(settings, "SAMPLE_INTERVAL_S",
-						 SAMPLE_INTERVAL_S_MIN, SAMPLE_INTERVAL_S_MAX,
-						 on_sample_interval, NULL);
+	if (!settings ||
+	    golioth_settings_register_int_with_range(settings, "SAMPLE_INTERVAL_S",
+						     SAMPLE_INTERVAL_S_MIN, SAMPLE_INTERVAL_S_MAX,
+						     on_sample_interval, NULL) != GOLIOTH_OK) {
+		LOG_ERR("Could not register the SAMPLE_INTERVAL_S setting");
+	}
 
 	struct golioth_rpc *rpc = golioth_rpc_init(client);
-	golioth_rpc_register(rpc, "reset_pulses", on_reset_pulses, NULL);
-	golioth_rpc_register(rpc, "status", on_status, NULL);
+	if (!rpc || golioth_rpc_register(rpc, "reset_pulses", on_reset_pulses, NULL) != GOLIOTH_OK ||
+	    golioth_rpc_register(rpc, "status", on_status, NULL) != GOLIOTH_OK) {
+		LOG_ERR("Could not register the RPC handlers");
+	}
 
 	int64_t last_ms = k_uptime_get();
 	int64_t next_ms = last_ms;

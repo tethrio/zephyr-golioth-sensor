@@ -11,12 +11,16 @@ counter advances with line speed. Swap `sensor_sim_read()` for real drivers on h
 ## What it does
 
 - Takes a reading every `SAMPLE_INTERVAL_S` seconds (default 5) on a fixed schedule and streams
-  it to Golioth on the `sensor` path as CBOR: `seq`, `age_ms`, `temp`, `pressure`, `pulses`,
+  it to Golioth on the `sensor` path as CBOR: `boot`, `seq`, `age_ms`, `temp`, `pressure`, `pulses`,
   `dropped`, `queued`. Sending runs in its own thread, so a slow or dead link never delays a
   reading.
 - Keeps up to 64 readings in a store-and-forward queue while it is offline. A reading leaves the
   queue only after Golioth acknowledges it. When the queue is full the oldest reading is dropped
   and counted, and `seq` is never reused, so gaps are visible in the cloud data.
+- Delivery is at least once. Each send carries an ID, and a reply is accepted only for the send
+  being waited for; a late reply to a send that already timed out is logged and ignored. The
+  reading is then sent again, so the cloud can receive it twice. `boot` is random per start-up,
+  so (`boot`, `seq`) identifies a reading even across resets and can be used to drop duplicates.
 - `age_ms` is how old the reading was when it was sent, so readings delivered after an outage
   keep their real time.
 - Golioth Settings: `SAMPLE_INTERVAL_S` (1 to 3600) changes the interval from the console.
@@ -92,7 +96,7 @@ datagram for a time window, using a small `LD_PRELOAD` library. The sends still 
 on a link that fails beyond the first hop.
 
 ```sh
-tests/outage/run.sh build 30 60 100   # drop from 30 s to 60 s, stop at 100 s
+tests/outage/run.sh build/native_sim 30 60 100   # drop from 30 s to 60 s, stop at 100 s
 ```
 
 Result on 15 December 2026 (Golioth Firmware SDK v0.23.0, interval 5 s):
@@ -106,6 +110,11 @@ Result on 15 December 2026 (Golioth Firmware SDK v0.23.0, interval 5 s):
 
 A longer run (drop from 30 s to 90 s) queued 12 readings and delivered all of them after the
 reconnect.
+
+A drop from 30 s to 41 s, just longer than the app's 10 s send timeout, produced a late reply:
+CoAP's own retransmission of seq 6 got through after the app had given up. The app ignored the
+late reply and resent seq 6, and LightDB Stream held seq 6 twice with the same `boot`. The late
+copy shows `age_ms` 0 because its age was computed when it was first encoded.
 
 ## Unit tests
 
@@ -121,8 +130,8 @@ west sdk install -t arm-zephyr-eabi
 west build -b nucleo_h563zi app -d build/nucleo_h563zi
 ```
 
-The board uses Ethernet with DHCP. A build with GNU Arm Embedded GCC uses about 270 KiB of flash
-and 93 KiB of RAM. Credentials are set over the Zephyr shell as in the Golioth samples. This build is compiled in
+The board uses Ethernet with DHCP. A build with GNU Arm Embedded GCC uses about 271 KiB of flash
+and 97 KiB of RAM. Credentials are set over the Zephyr shell as in the Golioth samples. This build is compiled in
 CI but has not been run on a board yet.
 
 ## Not covered yet
@@ -132,6 +141,8 @@ CI but has not been run on a board yet.
 - Real sensors. The simulated values are there to exercise the cloud path.
 - `temp` is sent as a 32-bit float, so the console shows values such as 24.857999801635742.
   Send milli-degrees as an integer if you need exact values.
+- Counter limits: `seq` and `pulses` are 32-bit and wrap, and `seq` restarts at 0 on every boot
+  (with a new `boot`). `age_ms` is approximate, measured with the uptime clock.
 - Persistent storage of the queue. Readings held in RAM are lost on a reset. The
   [rtu2mqtt](https://github.com/tethrio/rtu2mqtt) reference design shows a flash queue that
   survives power cuts.
