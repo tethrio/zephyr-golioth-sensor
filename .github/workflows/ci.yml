@@ -19,7 +19,7 @@ jobs:
           west init -l zephyr-golioth-sensor
           west config manifest.project-filter -- '-.*,+golioth-firmware-sdk,+zephyr,+mbedtls,+zcbor,+picolibc,+cmsis,+cmsis_6,+hal_stm32'
           west update --narrow -o=--depth=1
-          pip install -r zephyr/scripts/requirements-base.txt
+          pip install -r zephyr/scripts/requirements-base.txt -r zephyr/scripts/requirements-build-test.txt -r zephyr/scripts/requirements-run-test.txt
       - name: Zephyr SDK (Arm toolchain only)
         working-directory: ws
         run: west sdk install -t arm-zephyr-eabi

@@ -71,6 +71,7 @@ logic is covered by the unit tests; the live outage test against Golioth has not
 ## Unit tests
 
 ```sh
+pip install -r ../zephyr/scripts/requirements-build-test.txt -r ../zephyr/scripts/requirements-run-test.txt
 west twister -T tests -p native_sim/native/64
 ```
 
