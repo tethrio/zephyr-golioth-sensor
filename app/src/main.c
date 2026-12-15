@@ -33,7 +33,10 @@ static K_SEM_DEFINE(send_wake, 0, 1);
 static K_SEM_DEFINE(app_ready, 0, 1);
 static enum golioth_status send_status;
 /* ID of the send currently waited for. A completion with any other ID is a late reply to an
- * earlier send that already timed out, and is ignored. */
+ * earlier send that already timed out, and is ignored. The ID check and the semaphore give in
+ * on_sent() are not one atomic step; this relies on the Golioth client thread (priority 5)
+ * outranking the sender thread (priority 8) on a single core, so the sender cannot start the
+ * next send between them. Revisit this on SMP or if the priorities change. */
 static atomic_t send_gen;
 static uint32_t boot_id;
 

@@ -12,24 +12,28 @@ counter advances with line speed. Swap `sensor_sim_read()` for real drivers on h
 
 - Takes a reading every `SAMPLE_INTERVAL_S` seconds (default 5) on a fixed schedule and streams
   it to Golioth on the `sensor` path as CBOR: `boot`, `seq`, `age_ms`, `temp`, `pressure`, `pulses`,
-  `dropped`, `queued`. Sending runs in its own thread, so a slow or dead link never delays a
-  reading. Each reading is due one interval after the previous one
+  `dropped`, `queued`. Sending runs in its own thread, so waiting on a slow or dead link does
+  not hold up sampling. Each reading is due one interval after the previous one
   was due, so normal loop work does not add drift. If a cycle overruns, the schedule restarts from
   that moment and the missed readings are not taken afterwards.
 - Keeps up to 64 readings in a store-and-forward queue while it is offline. A reading leaves the
-  queue only after Golioth acknowledges it. When the queue is full the oldest reading is dropped
+  queue when Golioth acknowledges it, when it is dropped by overflow, or (in the unexpected case
+  that its record cannot be encoded) when it is discarded with an error log. When the queue is full the oldest reading is dropped
   and counted, and `seq` only increases within one boot (it is 32-bit, wraps after 2^32
   readings and restarts at 0 on every boot), so gaps are visible in the cloud data.
-- Delivery is at least once for readings that are still in the queue when the link comes back;
-  readings dropped by overflow, or lost in RAM on a reset, are not delivered. Each send carries an ID, and a reply is accepted only for the send
+- Delivery is at least once for readings still in the queue: the app keeps retrying the oldest
+  one until Golioth acknowledges it, as long as the link lets a send succeed. Readings dropped by
+  overflow, or lost from RAM on a reset, are not delivered. Each send carries an ID, and a reply is accepted only for the send
   being waited for; a late reply to a send that already timed out is logged and ignored. The
   reading is then sent again, so the cloud can receive it twice. `boot` is a random 32-bit value
   drawn at each start (on native_sim the entropy source is seeded from `/dev/urandom` through
   `app/boards/native_sim*.conf`), so per device (`boot`, `seq`) identifies a reading across
   resets and can be used to drop duplicates. Two starts can draw the same 32-bit value, with a
   probability of about one in four billion per pair.
-- `age_ms` is how old the reading was when its record was encoded for sending, so readings delivered after an outage
-  keep their real time.
+- `age_ms` is how old the reading was when its record was encoded for sending. If CoAP itself
+  retransmits a record, the age inside it does not change, so the time of arrival minus `age_ms`
+  is only an estimate of when the reading was taken. Add an absolute timestamp if you need exact
+  event times.
 - Golioth Settings: `SAMPLE_INTERVAL_S` (1 to 3600) changes the interval from the console.
 - Golioth RPC: `reset_pulses` clears the pulse counter; `status` returns the queue depth, drop
   count, next sequence number and interval.
@@ -63,7 +67,7 @@ west build -b native_sim/native/64 app -d build/native_sim
 ```
 
 Create a device in the Golioth console, and a pipeline that stores the `sensor` path (without
-one, Golioth accepts the data but keeps nothing):
+one, Golioth accepts the data but nothing reaches LightDB Stream):
 
 ```yaml
 filter:
@@ -98,14 +102,16 @@ Without credentials it still runs, and you can watch the queue fill up:
 
 ## Outage test
 
-`tests/outage/run.sh` runs the native_sim build against Golioth and drops every outgoing CoAP
+`tests/outage/run.py` runs the native_sim build against Golioth and drops every outgoing CoAP
 datagram for a time window, using a small `LD_PRELOAD` library. The sends still report success, as
 on a link that fails beyond the first hop. The window is measured with the host's monotonic clock
-from the moment the library loads, so it includes start-up time. The script exits non-zero if the
-simulator fails for any reason other than the timeout that ends the run.
+from the moment the library loads, so it includes start-up time. The script supervises the
+simulator itself: it exits 0 only when it stopped the run at `TOTAL_S`, returns the simulator's own
+status if it exits early (1 for an early exit with status 0), and exits 2 for bad arguments or a
+missing build. It prints the path of the full log.
 
 ```sh
-tests/outage/run.sh build/native_sim 30 60 100   # drop from 30 s to 60 s, stop at 100 s
+tests/outage/run.py build/native_sim 30 60 100   # drop from 30 s to 60 s, stop at 100 s
 ```
 
 Result on 15 December 2026 (Golioth Firmware SDK v0.23.0, interval 5 s):

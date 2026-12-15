@@ -1,5 +1,7 @@
 name: ci
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -22,7 +24,9 @@ jobs:
           pip install -r zephyr/scripts/requirements-base.txt -r zephyr/scripts/requirements-build-test.txt -r zephyr/scripts/requirements-run-test.txt
       - name: Zephyr SDK (Arm toolchain only)
         working-directory: ws
-        # Authenticated so the SDK release lookup does not hit the anonymous API rate limit.
+        # Authenticated so the SDK release lookup does not hit the anonymous API rate limit. The
+        # token is the short-lived job token. Do not add -v/-vv here or shell tracing: the SDK
+        # command logs its arguments at verbose levels.
         env:
           GH_TOKEN: ${{ github.token }}
         run: west sdk install -t arm-zephyr-eabi --personal-access-token "$GH_TOKEN"
