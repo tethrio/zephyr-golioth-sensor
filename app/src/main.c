@@ -28,12 +28,17 @@ static K_MUTEX_DEFINE(state_lock);
 static atomic_t sample_interval_s = ATOMIC_INIT(CONFIG_APP_SAMPLE_INTERVAL_S);
 static atomic_t reset_requested;
 static K_SEM_DEFINE(send_done, 0, 1);
+static K_SEM_DEFINE(send_wake, 0, 1);
 static enum golioth_status send_status;
 
 static void on_client_event(struct golioth_client *c, enum golioth_client_event event, void *arg)
 {
-	LOG_INF("Golioth client %s",
-		event == GOLIOTH_CLIENT_EVENT_CONNECTED ? "connected" : "disconnected");
+	bool connected = event == GOLIOTH_CLIENT_EVENT_CONNECTED;
+
+	LOG_INF("Golioth client %s", connected ? "connected" : "disconnected");
+	if (connected) {
+		k_sem_give(&send_wake);
+	}
 }
 
 static enum golioth_settings_status on_sample_interval(int32_t value, void *arg)
@@ -127,6 +132,19 @@ static void flush_queue(void)
 	}
 }
 
+/* Sending runs in its own thread so a slow or dead link never delays sampling. */
+static void sender_thread(void *a, void *b, void *c)
+{
+	while (true) {
+		k_sem_take(&send_wake, K_SECONDS(1));
+		if (client) {
+			flush_queue();
+		}
+	}
+}
+
+K_THREAD_DEFINE(sender, 4096, sender_thread, NULL, NULL, NULL, K_PRIO_PREEMPT(8), 0, 0);
+
 int main(void)
 {
 	LOG_INF("Line sensor starting, queue depth %d", CONFIG_APP_QUEUE_DEPTH);
@@ -149,6 +167,7 @@ int main(void)
 	golioth_rpc_register(rpc, "status", on_status, NULL);
 
 	int64_t last_ms = k_uptime_get();
+	int64_t next_ms = last_ms;
 
 	while (true) {
 		int64_t now = k_uptime_get();
@@ -169,8 +188,15 @@ int main(void)
 			s.temp_mc / 1000, s.temp_mc % 1000, s.pressure_pa, s.pulses,
 			(unsigned)queued, dropped ? " (oldest dropped)" : "");
 
-		flush_queue();
-		k_sleep(K_SECONDS(atomic_get(&sample_interval_s)));
+		k_sem_give(&send_wake);
+
+		/* Fixed schedule: the next reading is due one interval after the previous one was
+		 * due, not one interval after this loop finished. */
+		next_ms += (int64_t)atomic_get(&sample_interval_s) * 1000;
+		if (next_ms < k_uptime_get()) {
+			next_ms = k_uptime_get();
+		}
+		k_sleep(K_TIMEOUT_ABS_MS(next_ms));
 	}
 	return 0;
 }

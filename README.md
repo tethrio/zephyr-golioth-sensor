@@ -10,8 +10,10 @@ counter advances with line speed. Swap `sensor_sim_read()` for real drivers on h
 
 ## What it does
 
-- Takes a reading every `SAMPLE_INTERVAL_S` seconds (default 5) and streams it to Golioth on the
-  `sensor` path as CBOR: `seq`, `age_ms`, `temp`, `pressure`, `pulses`, `dropped`, `queued`.
+- Takes a reading every `SAMPLE_INTERVAL_S` seconds (default 5) on a fixed schedule and streams
+  it to Golioth on the `sensor` path as CBOR: `seq`, `age_ms`, `temp`, `pressure`, `pulses`,
+  `dropped`, `queued`. Sending runs in its own thread, so a slow or dead link never delays a
+  reading.
 - Keeps up to 64 readings in a store-and-forward queue while it is offline. A reading leaves the
   queue only after Golioth acknowledges it. When the queue is full the oldest reading is dropped
   and counted, and `seq` is never reused, so gaps are visible in the cloud data.
@@ -29,12 +31,13 @@ counter advances with line speed. Swap `sensor_sim_read()` for real drivers on h
 | `app/src/sample_queue.c` | Store-and-forward queue |
 | `app/src/sensor_sim.c` | Deterministic simulated sensor |
 | `app/src/record.c` | CBOR encoding of one reading |
+| `tests/outage` | `LD_PRELOAD` packet-drop library and script for the outage test against Golioth |
 | `tests/unit` | ztest suites for the queue, the sensor model and the CBOR record, run on `native_sim` |
 | `west.yml` | Pulls the Golioth Firmware SDK v0.23.0, which pins Zephyr v4.3.0 |
 
 ## Build and run on your PC
 
-Linux with Python 3.10 or newer, CMake, Ninja, `dtc` and GCC.
+Linux with Python 3.12 as used in CI, CMake, Ninja, `dtc`, `gperf` and GCC.
 
 ```sh
 mkdir golioth-sensor-ws && cd golioth-sensor-ws
@@ -45,15 +48,33 @@ west update --narrow -o=--depth=1
 pip install -r zephyr/scripts/requirements-base.txt
 
 cd zephyr-golioth-sensor
-west build -b native_sim/native/64 app
+west build -b native_sim/native/64 app -d build/native_sim
 ```
 
-Create a device in the Golioth console, then pass its PSK credentials through the environment:
+Create a device in the Golioth console, and a pipeline that stores the `sensor` path (without
+one, Golioth accepts the data but keeps nothing):
+
+```yaml
+filter:
+  path: "/sensor"
+  content_type: application/cbor
+steps:
+  - name: convert-to-json
+    transformer:
+      type: cbor-to-json
+      version: v1
+  - name: send-to-lightdb-stream
+    destination:
+      type: lightdb-stream
+      version: v1
+```
+
+Then pass the device's PSK credentials through the environment:
 
 ```sh
 export GOLIOTH_SAMPLE_PSK_ID='device-id@project-id'
 export GOLIOTH_SAMPLE_PSK='the-device-psk'
-./build/zephyr/zephyr.exe
+./build/native_sim/zephyr/zephyr.exe
 ```
 
 Without credentials it still runs, and you can watch the queue fill up:
@@ -64,9 +85,27 @@ Without credentials it still runs, and you can watch the queue fill up:
 <inf> line_sensor: seq 2 temp 24.882 C pressure 101242 Pa pulses 1202 queued 3
 ```
 
-To test an outage, start it with credentials, block outgoing UDP port 5684 (CoAP over DTLS) for a
-minute, and unblock it. The queued readings should then go out oldest first. So far the queue
-logic is covered by the unit tests; the live outage test against Golioth has not been run yet.
+## Outage test
+
+`tests/outage/run.sh` runs the native_sim build against Golioth and drops every outgoing CoAP
+datagram for a time window, using a small `LD_PRELOAD` library. The sends still report success, as
+on a link that fails beyond the first hop.
+
+```sh
+tests/outage/run.sh build 30 60 100   # drop from 30 s to 60 s, stop at 100 s
+```
+
+Result on 15 December 2026 (Golioth Firmware SDK v0.23.0, interval 5 s):
+
+- Readings kept their 5 s schedule through the outage.
+- The send of seq 7 timed out and was retried; seq 7 to 12 stayed queued, and the client
+  reported the disconnect at 60 s.
+- The client reconnected at 62 s. The six queued readings reached Golioth LightDB Stream within
+  2 s, oldest first, with `age_ms` from 27,100 down to 4,090.
+- LightDB Stream held seq 0 to 20 exactly once each: no gaps and no duplicates.
+
+A longer run (drop from 30 s to 90 s) queued 12 readings and delivered all of them after the
+reconnect.
 
 ## Unit tests
 
@@ -78,11 +117,12 @@ west twister -T tests -p native_sim/native/64
 ## NUCLEO-H563ZI
 
 ```sh
-west build -b nucleo_h563zi app
+west sdk install -t arm-zephyr-eabi
+west build -b nucleo_h563zi app -d build/nucleo_h563zi
 ```
 
-The board uses Ethernet with DHCP. On Zephyr v4.3.0 the image is about 270 KB of flash and 93 KB of
-RAM. Credentials are set over the Zephyr shell as in the Golioth samples. This build is compiled in
+The board uses Ethernet with DHCP. A build with GNU Arm Embedded GCC uses about 270 KiB of flash
+and 93 KiB of RAM. Credentials are set over the Zephyr shell as in the Golioth samples. This build is compiled in
 CI but has not been run on a board yet.
 
 ## Not covered yet
@@ -90,6 +130,8 @@ CI but has not been run on a board yet.
 - Over-the-air updates. They need a bootloader and a real board, so they are left for a hardware
   version.
 - Real sensors. The simulated values are there to exercise the cloud path.
+- `temp` is sent as a 32-bit float, so the console shows values such as 24.857999801635742.
+  Send milli-degrees as an integer if you need exact values.
 - Persistent storage of the queue. Readings held in RAM are lost on a reset. The
   [rtu2mqtt](https://github.com/tethrio/rtu2mqtt) reference design shows a flash queue that
   survives power cuts.
@@ -97,7 +139,8 @@ CI but has not been run on a board yet.
 ## Licence
 
 MIT for the code in this repository. The two files in `app/socs/` are copied from the Golioth
-Firmware SDK examples (Apache-2.0). The Golioth SDK and Zephyr keep their own licences.
+Firmware SDK v0.23.0 stream example and are distributed under [Apache-2.0](app/socs/LICENSE).
+The Golioth SDK and Zephyr keep their own licences.
 
 Maintained by [Tethrio Technologies](https://tethrio.com), an embedded firmware studio.
 Questions: open an issue or write to connect@tethrio.com.
