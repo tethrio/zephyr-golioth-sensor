@@ -4,11 +4,11 @@
 
 Usage: tests/outage/run.py BUILD_DIR [START_S] [END_S] [TOTAL_S]
 
-Needs GOLIOTH_SAMPLE_PSK_ID and GOLIOTH_SAMPLE_PSK in the environment, and START_S < END_S < TOTAL_S
-so the whole outage and some time after it fall inside the run. Exit status: 0 when the simulator
-was still running at TOTAL_S and this script stopped it; otherwise the simulator's own exit status
-(1 if it exited with 0, 128+N if a signal N ended it), 130 on Ctrl-C, or 2 for bad arguments or a
-build or launch problem.
+Needs GOLIOTH_SAMPLE_PSK_ID and GOLIOTH_SAMPLE_PSK in the environment, and START_S < END_S < TOTAL_S.
+Exit status: 0 when the simulator was still running at TOTAL_S and this script stopped it;
+otherwise the simulator's own exit status (1 if it exited with 0, 128+N if signal N ended it);
+130 or 143 if this script got SIGINT or SIGTERM; 2 for bad arguments or a build, log or launch
+problem; 3 if the output could not be captured to the log file.
 """
 
 import math
@@ -20,6 +20,10 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+POLL_S = 0.2
+EOF_GRACE_S = 0.5
+JOIN_LIMIT_S = 5.0
 
 
 def seconds(text, name):
@@ -34,16 +38,40 @@ def seconds(text, name):
     return value
 
 
-def copy_filtered(src, log):
-    # The SDK prints the PSK ID at start-up; such lines never reach the console or the log file.
-    for raw in iter(src.readline, b""):
-        line = raw.decode(errors="replace")
-        if "psk" in line.lower():
-            continue
-        log.write(line)
-        log.flush()
-        sys.stdout.write(line)
-        sys.stdout.flush()
+def copy_filtered(src, log, secrets, errors):
+    """Copies the simulator output to the log and the console, dropping credential lines.
+
+    A line is dropped if it contains "psk" in any case or the value of either credential
+    variable. Filtering happens before any write. A log write error is recorded and the pipe is
+    still drained so the simulator never blocks; a console error only stops the console copy.
+    """
+    log_ok = True
+    console_ok = True
+    try:
+        for raw in iter(src.readline, b""):
+            line = raw.decode(errors="replace")
+            if "psk" in line.lower() or any(s in line for s in secrets):
+                continue
+            if log_ok:
+                try:
+                    log.write(line)
+                    log.flush()
+                except OSError as e:
+                    log_ok = False
+                    errors.append(f"writing the log failed: {e}")
+            if console_ok:
+                try:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                except Exception:  # noqa: BLE001 - closed or missing stdout
+                    console_ok = False
+    except Exception as e:  # noqa: BLE001 - any reader failure must reach the exit status
+        errors.append(f"reading the simulator output failed: {e}")
+        try:
+            while src.read(65536):
+                pass
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def exit_status(code):
@@ -52,7 +80,19 @@ def exit_status(code):
     return code if code > 0 else 1
 
 
+def kill_group(pgid):
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def main(argv):
+    # SIGINT and SIGTERM only set a flag, so no step below can be cut short.
+    got_signal = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda signum, frame: got_signal.append(signum))
+
     if not 2 <= len(argv) <= 5:
         print(__doc__.strip().splitlines()[2], file=sys.stderr)
         return 2
@@ -78,48 +118,75 @@ def main(argv):
         print(f"cannot build the drop library: {e}", file=sys.stderr)
         return 2
     log_path = work / "sim.log"
-    env = dict(os.environ, DROP_START_S=str(start), DROP_END_S=str(end), LD_PRELOAD=str(lib))
-
     try:
-        # The simulator writes its flash image to the working directory, so run it in work/.
-        child = subprocess.Popen([str(exe)], cwd=work, env=env, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT)
+        log = open(log_path, "w")
     except OSError as e:
-        print(f"cannot start {exe}: {e}", file=sys.stderr)
+        print(f"cannot open {log_path}: {e}", file=sys.stderr)
         return 2
+    env = dict(os.environ, DROP_START_S=str(start), DROP_END_S=str(end), LD_PRELOAD=str(lib))
+    secrets = [v for v in (os.environ.get("GOLIOTH_SAMPLE_PSK_ID"),
+                           os.environ.get("GOLIOTH_SAMPLE_PSK")) if v and len(v) >= 4]
 
-    began = time.monotonic()
-    deadline = False
-    interrupted = False
-    with open(log_path, "w") as log:
-        copier = threading.Thread(target=copy_filtered, args=(child.stdout, log), daemon=True)
-        copier.start()
+    errors = []
+    try:
+        if got_signal:
+            print("interrupted before launch", file=sys.stderr)
+            return 128 + got_signal[0]
         try:
-            try:
-                child.wait(timeout=total)
-            except subprocess.TimeoutExpired:
-                deadline = True
-        except KeyboardInterrupt:
-            interrupted = True
-        finally:
-            # The only place the child is stopped. The PID is not reaped before wait() returns,
-            # so kill() cannot reach another process; if the child exits on its own first, the
-            # signal has no effect and wait() returns its own status.
-            if child.poll() is None:
-                child.kill()
-            while True:
-                try:
-                    child.wait()
-                    break
-                except KeyboardInterrupt:
-                    interrupted = True
-            copier.join()
-    ran = time.monotonic() - began
-    print(f"log (PSK lines removed): {log_path}", file=sys.stderr)
+            # The simulator writes its flash image to the working directory, so run it in work/.
+            # Its own session makes it and anything it starts one process group to stop.
+            child = subprocess.Popen([str(exe)], cwd=work, env=env, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as e:
+            print(f"cannot start {exe}: {e}", file=sys.stderr)
+            return 2
+        began = time.monotonic()
+        reader = threading.Thread(target=copy_filtered, args=(child.stdout, log, secrets, errors),
+                                  daemon=True)
+        reader.start()
 
-    if interrupted:
+        deadline = False
+        while not got_signal:
+            remaining = began + total - time.monotonic()
+            if remaining <= 0:
+                deadline = True
+                break
+            try:
+                child.wait(timeout=min(remaining, POLL_S))
+                break
+            except subprocess.TimeoutExpired:
+                pass
+
+        # The PID is not reaped until wait() returns, so the group ID cannot be reused here. If
+        # the child already exited on its own, it is a zombie, SIGKILL has no effect on it and
+        # wait() returns its own status.
+        if child.returncode is None:
+            kill_group(child.pid)
+        child.wait()
+        ran = time.monotonic() - began
+        reader.join(EOF_GRACE_S)
+        if reader.is_alive():
+            # Something the simulator started still holds the pipe open. The group still exists
+            # while it does, so the ID is still ours.
+            kill_group(child.pid)
+            reader.join(JOIN_LIMIT_S)
+            if reader.is_alive():
+                errors.append(f"output still open {JOIN_LIMIT_S:.0f} s after the simulator stopped")
+    finally:
+        try:
+            log.close()
+        except OSError as e:
+            if not errors:
+                errors.append(f"writing the log failed: {e}")
+    print(f"log (credential lines removed): {log_path}", file=sys.stderr)
+    for e in errors:
+        print(e, file=sys.stderr)
+
+    if got_signal:
         print("interrupted", file=sys.stderr)
-        return 130
+        return 128 + got_signal[0]
+    if errors:
+        return 3
     status = child.returncode
     if deadline and status == -signal.SIGKILL:
         # Stopped at TOTAL_S. An outside SIGKILL landing at the same moment looks the same.

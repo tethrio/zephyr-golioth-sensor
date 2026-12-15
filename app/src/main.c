@@ -109,8 +109,9 @@ static void pop_if_head(uint32_t seq)
 	k_mutex_unlock(&state_lock);
 }
 
-/* Sends queued readings oldest first. A reading leaves the queue only after the cloud has
- * acknowledged it, so a disconnect mid-send keeps it for the next attempt.
+/* Sends queued readings oldest first. A reading leaves the queue here only when the cloud
+ * acknowledges it or its record cannot be encoded (the sampler also drops the oldest on
+ * overflow), so a disconnect mid-send keeps it for the next attempt.
  */
 static void flush_queue(void)
 {

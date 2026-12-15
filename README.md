@@ -108,13 +108,30 @@ Without credentials it still runs, and you can watch the queue fill up:
 datagram for a time window, using a small `LD_PRELOAD` library. The sends still report success, as
 on a link that fails beyond the first hop. The window is measured with the host's monotonic clock
 from the moment the library loads, so it includes start-up time. The script supervises the
-simulator itself and needs `START_S < END_S < TOTAL_S`, so the outage and some time after it fall
-inside the run. Exit 0 means only that the simulator was still running at `TOTAL_S` and the script
-stopped it; whether the readings arrived is checked in LightDB Stream. If the simulator exits on
-its own, even at the deadline, the script returns its status (1 for status 0, 128+N for signal N).
-Ctrl-C gives 130, and bad arguments, a missing build or a launch failure give 2. Lines containing
-the PSK are filtered before anything is written, to the console or to the log file whose path it
-prints.
+simulator itself and needs `START_S < END_S < TOTAL_S`. `TOTAL_S` is counted by the script from the launch
+and the drop window by the library from when it loads in the simulator, so the two start a few
+milliseconds apart; leave at least 15 s between `END_S` and `TOTAL_S` to see the recovery.
+
+Exit status:
+
+- 0: the simulator was still running at `TOTAL_S` and the script stopped it. This says nothing
+  about delivery, which is checked in LightDB Stream. A SIGKILL from elsewhere at that exact
+  moment would look the same.
+- The simulator's own status if it exits on its own, even at the deadline (1 for status 0,
+  128+N for signal N).
+- 130 or 143 if the script gets SIGINT or SIGTERM once it has started; the simulator and
+  anything it started are stopped first. A Ctrl-C while Python itself is still starting ends it
+  before any of that exists.
+- 2 for bad arguments, a missing build, or a build, log-file or launch failure.
+- 3 if the output could not be written to the log file, or if a process that left the
+  simulator's process group (for example with `setsid`) still holds the output open 5 s after
+  the simulator stopped. Such a process is not stopped.
+
+The simulator runs in its own process group, which is stopped as a whole. Output lines that
+contain `psk` in any case, or the value of `GOLIOTH_SAMPLE_PSK_ID` or `GOLIOTH_SAMPLE_PSK`, are
+dropped before anything is written to the console or to the log file whose path the script
+prints. The filter works on whole lines; a credential split across lines by the program printing
+it would not be caught.
 
 ```sh
 tests/outage/run.py build/native_sim 30 60 100   # drop from 30 s to 60 s, stop at 100 s
