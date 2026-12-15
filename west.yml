@@ -1,0 +1,14 @@
+# West manifest: this repository is the manifest, and it pulls in the Golioth Firmware SDK,
+# which pins Zephyr. Limit the modules fetched with:
+#   west config manifest.project-filter -- '-.*,+zephyr,+mbedtls,+zcbor,+picolibc,+cmsis,+cmsis_6,+hal_stm32'
+manifest:
+  projects:
+    - name: golioth-firmware-sdk
+      url: https://github.com/golioth/golioth-firmware-sdk
+      revision: v0.23.0
+      path: modules/lib/golioth-firmware-sdk
+      submodules: true
+      import:
+        file: west-zephyr.yml
+  self:
+    path: zephyr-golioth-sensor

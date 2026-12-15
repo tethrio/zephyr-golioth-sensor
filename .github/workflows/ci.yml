@@ -1,0 +1,30 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: zephyr-golioth-sensor
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Set up Zephyr workspace
+        uses: zephyrproject-rtos/action-zephyr-setup@v1
+        with:
+          app-path: zephyr-golioth-sensor
+          toolchains: arm-zephyr-eabi
+          west-project-filter: -.*,+zephyr,+mbedtls,+zcbor,+picolibc,+cmsis,+cmsis_6,+hal_stm32
+      - name: Unit tests on native_sim
+        working-directory: zephyr-golioth-sensor
+        run: west twister -T tests -p native_sim/native/64 --inline-logs -v
+      - name: Build app for native_sim
+        working-directory: zephyr-golioth-sensor
+        run: west build -b native_sim/native/64 app -d build/native_sim
+      - name: Build app for NUCLEO-H563ZI (STM32H563)
+        working-directory: zephyr-golioth-sensor
+        run: |
+          west build -b nucleo_h563zi app -d build/nucleo_h563zi
+          size=$(stat -c %s build/nucleo_h563zi/zephyr/zephyr.bin)
+          echo "zephyr.bin: $size bytes"

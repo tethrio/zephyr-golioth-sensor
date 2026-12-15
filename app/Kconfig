@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+
+menu "Line sensor"
+
+config APP_QUEUE_DEPTH
+	int "Readings kept while offline"
+	default 64
+	help
+	  Store-and-forward depth. When full, the oldest reading is dropped and counted.
+
+config APP_SAMPLE_INTERVAL_S
+	int "Default sample interval in seconds"
+	default 5
+	range 1 3600
+
+config APP_SIM_SEED
+	int "Seed for the simulated sensor"
+	default 1
+
+endmenu
+
+source "${ZEPHYR_GOLIOTH_FIRMWARE_SDK_MODULE_DIR}/examples/zephyr/common/Kconfig.defconfig"
+
+source "Kconfig.zephyr"
