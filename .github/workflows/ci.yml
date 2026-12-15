@@ -22,7 +22,10 @@ jobs:
           pip install -r zephyr/scripts/requirements-base.txt -r zephyr/scripts/requirements-build-test.txt -r zephyr/scripts/requirements-run-test.txt
       - name: Zephyr SDK (Arm toolchain only)
         working-directory: ws
-        run: west sdk install -t arm-zephyr-eabi
+        # Authenticated so the SDK release lookup does not hit the anonymous API rate limit.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: west sdk install -t arm-zephyr-eabi --personal-access-token "$GH_TOKEN"
       - name: Unit tests on native_sim
         working-directory: ws/zephyr-golioth-sensor
         run: west twister -T tests -p native_sim/native/64 --inline-logs -v -O ../twister-out
