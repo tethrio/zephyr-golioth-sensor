@@ -96,9 +96,6 @@ static void on_sent(struct golioth_client *c, enum golioth_status status,
 	k_sem_give(&send_done);
 }
 
-/* Sends queued readings oldest first. A reading leaves the queue only after the cloud has
- * acknowledged it, so a disconnect mid-send keeps it for the next attempt.
- */
 /* Removes the head only if it is still the reading with this seq. The head changes when the
  * queue overflows while the lock is not held. */
 static void pop_if_head(uint32_t seq)
@@ -112,6 +109,9 @@ static void pop_if_head(uint32_t seq)
 	k_mutex_unlock(&state_lock);
 }
 
+/* Sends queued readings oldest first. A reading leaves the queue only after the cloud has
+ * acknowledged it, so a disconnect mid-send keeps it for the next attempt.
+ */
 static void flush_queue(void)
 {
 	uint8_t buf[RECORD_MAX_LEN];
@@ -154,6 +154,8 @@ static void flush_queue(void)
 		if (err != GOLIOTH_OK ||
 		    k_sem_take(&send_done, K_MSEC(SEND_TIMEOUT_MS)) != 0 ||
 		    send_status != GOLIOTH_OK) {
+			/* Retire this ID so a reply that comes after giving up is logged as late. */
+			atomic_inc(&send_gen);
 			LOG_WRN("Send of seq %u failed, keeping it queued", s.seq);
 			return;
 		}

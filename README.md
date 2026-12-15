@@ -24,7 +24,9 @@ counter advances with line speed. Swap `sensor_sim_read()` for real drivers on h
 - Delivery is at least once for readings still in the queue: the app keeps retrying the oldest
   one until Golioth acknowledges it, as long as the link lets a send succeed. Readings dropped by
   overflow, or lost from RAM on a reset, are not delivered. Each send carries an ID, and a reply is accepted only for the send
-  being waited for; a late reply to a send that already timed out is logged and ignored. The
+  being waited for. When the wait times out the app retires that ID, so a reply that comes later
+  is logged and ignored (one landing in the instant between the timeout and the retirement is
+  dropped without a log by the next attempt). The
   reading is then sent again, so the cloud can receive it twice. `boot` is a random 32-bit value
   drawn at each start (on native_sim the entropy source is seeded from `/dev/urandom` through
   `app/boards/native_sim*.conf`), so per device (`boot`, `seq`) identifies a reading across
@@ -106,9 +108,13 @@ Without credentials it still runs, and you can watch the queue fill up:
 datagram for a time window, using a small `LD_PRELOAD` library. The sends still report success, as
 on a link that fails beyond the first hop. The window is measured with the host's monotonic clock
 from the moment the library loads, so it includes start-up time. The script supervises the
-simulator itself: it exits 0 only when it stopped the run at `TOTAL_S`, returns the simulator's own
-status if it exits early (1 for an early exit with status 0), and exits 2 for bad arguments or a
-missing build. It prints the path of the full log.
+simulator itself and needs `START_S < END_S < TOTAL_S`, so the outage and some time after it fall
+inside the run. Exit 0 means only that the simulator was still running at `TOTAL_S` and the script
+stopped it; whether the readings arrived is checked in LightDB Stream. If the simulator exits on
+its own, even at the deadline, the script returns its status (1 for status 0, 128+N for signal N).
+Ctrl-C gives 130, and bad arguments, a missing build or a launch failure give 2. Lines containing
+the PSK are filtered before anything is written, to the console or to the log file whose path it
+prints.
 
 ```sh
 tests/outage/run.py build/native_sim 30 60 100   # drop from 30 s to 60 s, stop at 100 s

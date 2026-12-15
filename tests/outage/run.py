@@ -4,16 +4,20 @@
 
 Usage: tests/outage/run.py BUILD_DIR [START_S] [END_S] [TOTAL_S]
 
-Needs GOLIOTH_SAMPLE_PSK_ID and GOLIOTH_SAMPLE_PSK in the environment. Exit status: 0 when the
-run lasted TOTAL_S seconds and this script stopped the simulator; otherwise the simulator's own
-exit status (1 if it exited early with 0), or 2 for bad arguments or a build problem.
+Needs GOLIOTH_SAMPLE_PSK_ID and GOLIOTH_SAMPLE_PSK in the environment, and START_S < END_S < TOTAL_S
+so the whole outage and some time after it fall inside the run. Exit status: 0 when the simulator
+was still running at TOTAL_S and this script stopped it; otherwise the simulator's own exit status
+(1 if it exited with 0, 128+N if a signal N ended it), 130 on Ctrl-C, or 2 for bad arguments or a
+build or launch problem.
 """
 
 import math
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -30,6 +34,24 @@ def seconds(text, name):
     return value
 
 
+def copy_filtered(src, log):
+    # The SDK prints the PSK ID at start-up; such lines never reach the console or the log file.
+    for raw in iter(src.readline, b""):
+        line = raw.decode(errors="replace")
+        if "psk" in line.lower():
+            continue
+        log.write(line)
+        log.flush()
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def exit_status(code):
+    if code < 0:
+        return 128 - code
+    return code if code > 0 else 1
+
+
 def main(argv):
     if not 2 <= len(argv) <= 5:
         print(__doc__.strip().splitlines()[2], file=sys.stderr)
@@ -38,56 +60,72 @@ def main(argv):
     start = seconds(argv[2] if len(argv) > 2 else "30", "START_S")
     end = seconds(argv[3] if len(argv) > 3 else "90", "END_S")
     total = seconds(argv[4] if len(argv) > 4 else "150", "TOTAL_S")
-    if end < start or total <= 0:
-        print("need START_S <= END_S and TOTAL_S > 0", file=sys.stderr)
+    if not start < end < total:
+        print("need START_S < END_S < TOTAL_S", file=sys.stderr)
         return 2
     exe = build / "zephyr" / "zephyr.exe"
-    if not os.access(exe, os.X_OK):
+    if not exe.is_file() or not os.access(exe, os.X_OK):
         print(f"no simulator at {exe}", file=sys.stderr)
         return 2
 
     here = Path(__file__).resolve().parent
     work = Path(tempfile.mkdtemp(prefix="outage-"))
     lib = work / "drop.so"
-    subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-o", str(lib), str(here / "drop.c"),
-                    "-ldl"], check=True)
+    try:
+        subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-o", str(lib),
+                        str(here / "drop.c"), "-ldl"], check=True)
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f"cannot build the drop library: {e}", file=sys.stderr)
+        return 2
     log_path = work / "sim.log"
     env = dict(os.environ, DROP_START_S=str(start), DROP_END_S=str(end), LD_PRELOAD=str(lib))
 
-    stopped_by_us = False
-    began = time.monotonic()
-    with open(log_path, "wb") as log:
+    try:
         # The simulator writes its flash image to the working directory, so run it in work/.
-        child = subprocess.Popen([str(exe)], cwd=work, env=env, stdout=log,
+        child = subprocess.Popen([str(exe)], cwd=work, env=env, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT)
-        try:
-            child.wait(timeout=total)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait()
-            stopped_by_us = True
-        except KeyboardInterrupt:
-            child.kill()
-            child.wait()
-            log.close()
-            kept = [l for l in open(log_path, errors="replace") if "psk" not in l.lower()]
-            log_path.write_text("".join(kept))
-            print(f"interrupted; log kept at {log_path}", file=sys.stderr)
-            return 130
-    ran = time.monotonic() - began
+    except OSError as e:
+        print(f"cannot start {exe}: {e}", file=sys.stderr)
+        return 2
 
-    # The SDK prints the PSK ID at start-up; keep it out of both the console and the saved log.
-    with open(log_path, errors="replace") as log:
-        kept = [line for line in log if "psk" not in line.lower()]
-    log_path.write_text("".join(kept))
-    sys.stdout.write("".join(kept))
+    began = time.monotonic()
+    deadline = False
+    interrupted = False
+    with open(log_path, "w") as log:
+        copier = threading.Thread(target=copy_filtered, args=(child.stdout, log), daemon=True)
+        copier.start()
+        try:
+            try:
+                child.wait(timeout=total)
+            except subprocess.TimeoutExpired:
+                deadline = True
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            # The only place the child is stopped. The PID is not reaped before wait() returns,
+            # so kill() cannot reach another process; if the child exits on its own first, the
+            # signal has no effect and wait() returns its own status.
+            if child.poll() is None:
+                child.kill()
+            while True:
+                try:
+                    child.wait()
+                    break
+                except KeyboardInterrupt:
+                    interrupted = True
+            copier.join()
+    ran = time.monotonic() - began
     print(f"log (PSK lines removed): {log_path}", file=sys.stderr)
 
-    if stopped_by_us:
-        return 0
+    if interrupted:
+        print("interrupted", file=sys.stderr)
+        return 130
     status = child.returncode
+    if deadline and status == -signal.SIGKILL:
+        # Stopped at TOTAL_S. An outside SIGKILL landing at the same moment looks the same.
+        return 0
     print(f"simulator exited on its own after {ran:.1f} s with status {status}", file=sys.stderr)
-    return status if status > 0 else (128 - status if status < 0 else 1)
+    return exit_status(status)
 
 
 if __name__ == "__main__":
