@@ -211,10 +211,13 @@ def build_drop_library(here, work, env, got_signal):
     try:
         out_fd = os.open(work / "cc.out", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
                          0o600)
-        os.unlink(work / "cc.out")
     except OSError as e:
         return 2, f"cannot create the compiler output file: {e}"
     try:
+        try:
+            os.unlink(work / "cc.out")
+        except OSError as e:
+            return 2, f"cannot unlink the compiler output file: {e}"
         try:
             cc = subprocess.Popen(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-o",
                                    str(work / "drop.so"), str(here / "drop.c"), "-ldl"],
@@ -232,11 +235,19 @@ def build_drop_library(here, work, env, got_signal):
             return 2, f"compiler still running after {COMPILE_LIMIT_S:.0f} s"
         if cc.returncode == 0:
             return None
+        out = b""
+        complete = False
         try:
-            out = os.pread(out_fd, show + 1, 0)
+            # pread may return fewer bytes than asked, so read until the cap or end of file.
+            while len(out) <= show:
+                chunk = os.pread(out_fd, show + 1 - len(out), len(out))
+                if not chunk:
+                    complete = True
+                    break
+                out += chunk
         except OSError:
-            out = b""
-        truncated = len(out) > show
+            pass
+        truncated = not complete
         if truncated:
             # Drop the partial line at the cutoff, so no fragment of a filtered line is shown.
             out = out[:show]
