@@ -202,45 +202,56 @@ def supervise(child, limit, got_signal, errors, name):
 
 
 def build_drop_library(here, work, env, got_signal):
-    """Compiles drop.so under supervision. Returns (status, message) on failure, else None."""
-    out_path = work / "cc.out"
+    """Compiles drop.so under supervision. Returns (status, message) on failure, else None.
+
+    The compiler's output goes to a private temporary file that is unlinked as soon as it is
+    opened, so its raw contents never stay on disk; only a filtered excerpt is shown.
+    """
+    show = 4 * MAX_LINE
     try:
-        out_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        out_fd = os.open(work / "cc.out", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                         0o600)
+        os.unlink(work / "cc.out")
     except OSError as e:
-        return 2, f"cannot create {out_path}: {e}"
+        return 2, f"cannot create the compiler output file: {e}"
     try:
-        cc = subprocess.Popen(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-o",
-                               str(work / "drop.so"), str(here / "drop.c"), "-ldl"],
-                              env=env, stdin=subprocess.DEVNULL, stdout=out_fd,
-                              stderr=subprocess.STDOUT, start_new_session=True)
-    except OSError as e:
-        return 2, f"cannot build the drop library: {e}"
-    finally:
-        os.close(out_fd)
-    errors = []
-    why = supervise(cc, COMPILE_LIMIT_S, got_signal, errors, "compiler")
-    if errors:
-        return 3, "\n".join(errors)
-    if why == "signal":
-        return 2, "compiler stopped"
-    if why == "deadline":
-        return 2, f"compiler still running after {COMPILE_LIMIT_S:.0f} s"
-    if cc.returncode != 0:
         try:
-            with open(out_path, "rb") as f:
-                out = f.read(4 * MAX_LINE + 1)
+            cc = subprocess.Popen(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-o",
+                                   str(work / "drop.so"), str(here / "drop.c"), "-ldl"],
+                                  env=env, stdin=subprocess.DEVNULL, stdout=out_fd,
+                                  stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as e:
+            return 2, f"cannot build the drop library: {e}"
+        errors = []
+        why = supervise(cc, COMPILE_LIMIT_S, got_signal, errors, "compiler")
+        if errors:
+            return 3, "\n".join(errors)
+        if why == "signal":
+            return 2, "compiler stopped"
+        if why == "deadline":
+            return 2, f"compiler still running after {COMPILE_LIMIT_S:.0f} s"
+        if cc.returncode == 0:
+            return None
+        try:
+            out = os.pread(out_fd, show + 1, 0)
         except OSError:
             out = b""
-        shown = []
-        for line in out[:4 * MAX_LINE].splitlines():
-            if len(line) > MAX_LINE:
-                shown.append(DROPPED.strip())
-            elif not secret_line(line):
-                shown.append(line)
-        if len(out) > 4 * MAX_LINE:
-            shown.append(b"[compiler output truncated]")
-        return 2, "cannot build the drop library:\n" + b"\n".join(shown).decode(errors="replace")
-    return None
+        truncated = len(out) > show
+        if truncated:
+            # Drop the partial line at the cutoff, so no fragment of a filtered line is shown.
+            out = out[:show]
+            out = out[:out.rfind(b"\n") + 1]
+    finally:
+        os.close(out_fd)
+    shown = []
+    for line in out.splitlines():
+        if len(line) > MAX_LINE:
+            shown.append(DROPPED.strip())
+        elif not secret_line(line):
+            shown.append(line)
+    if truncated:
+        shown.append(b"[compiler output truncated]")
+    return 2, "cannot build the drop library:\n" + b"\n".join(shown).decode(errors="replace")
 
 
 def setup(argv, got_signal):

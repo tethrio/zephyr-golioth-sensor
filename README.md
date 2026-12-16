@@ -121,7 +121,8 @@ Exit status:
   128+N for signal N).
 - 130 or 143 if the script gets SIGINT or SIGTERM once it has started, including while it
   compiles the drop library; whatever it started is stopped first. A Ctrl-C while Python itself
-  is still starting ends it before any of that exists.
+  is still starting ends it before any of that exists. A signal that arrives after the result is
+  decided, while the final messages are written, does not change it.
 - 2 for bad arguments, a missing build, or a build, log-file or launch failure.
 - 3 if the output could not be written to the log file, if the simulator's or the compiler's
   process group could not be signalled, if the simulator was reaped by something other than the
@@ -143,7 +144,9 @@ The credential filter covers the simulator's output and the compiler's error out
 raw bytes and drops whole lines that contain `psk` in any case, or the value of
 `GOLIOTH_SAMPLE_PSK_ID` or `GOLIOTH_SAMPLE_PSK` when that value is at least 4 bytes long, before
 anything is written to the console or to the log file whose path the script prints. A line over
-64 KiB is replaced by a marker, and only the first 256 KiB of compiler output is shown. A
+64 KiB is replaced by a marker. The compiler's raw output is held in a private temporary file
+that is unlinked as soon as it is created, so it never stays on disk; on failure, the first
+256 KiB of it is shown filtered, ending at the last whole line. A
 credential split across lines by the program printing it is not caught. The script's own
 messages have those values, plain or backslash-escaped, replaced with `[redacted]`, an invalid time
 argument is not echoed, and the compiler runs without the two variables.
