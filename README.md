@@ -215,3 +215,5 @@ The Golioth SDK and Zephyr keep their own licences.
 
 Maintained by [Tethrio Technologies](https://tethrio.com), an embedded firmware studio.
 Questions: open an issue or write to connect@tethrio.com.
+
+Follow Tethrio on [LinkedIn](https://www.linkedin.com/company/145337401/).
