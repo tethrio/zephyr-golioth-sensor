@@ -123,24 +123,30 @@ Exit status:
   compiles the drop library; whatever it started is stopped first. A Ctrl-C while Python itself
   is still starting ends it before any of that exists.
 - 2 for bad arguments, a missing build, or a build, log-file or launch failure.
-- 3 if the output could not be written to the log file, if the simulator's process group could
-  not be signalled, or if the output was still open, or the log or console still blocked, 5 s
-  after the simulator stopped.
+- 3 if the output could not be written to the log file, if the simulator's or the compiler's
+  process group could not be signalled, if the simulator was reaped by something other than the
+  script, or if the output was still open, or the log or console still blocked, 5 s after the
+  simulator stopped. In that last case the log may be incomplete.
 
-The simulator runs in its own session and process group. When it exits, or is stopped at
-`TOTAL_S`, every process still in that group is killed before the simulator's exit status is
-collected, so the group ID cannot have been reused. A process that moves itself to another group
-or session (for example with `setsid` or `setpgid`) is outside that boundary and is not stopped;
-if it still holds the output, the script gives up after 5 s and returns 3. A console that stops
-reading also stalls the simulator, since its output is copied line by line.
+The simulator and the compiler that builds the drop library each run in their own session and
+process group. When one exits, is stopped at its time limit (`TOTAL_S`, or 60 s for the
+compiler) or the script gets a signal, every process still in its group is killed before its
+exit status is collected, so the group ID cannot have been reused. The script resets SIGCHLD to
+its default first; if the child was reaped anyway, it does not signal the group and returns 3.
+A process that moves itself to another group or session (for example with `setsid` or
+`setpgid`) is outside that boundary and is not stopped; if it still holds the output, the script
+gives up after 5 s and returns 3. A console that stops reading also stalls the simulator, since
+its output is copied line by line. The script's own messages go to stderr at the end and are
+dropped if stderr does not take them within 2 s; the exit status does not depend on them.
 
 The credential filter covers the simulator's output and the compiler's error output. It works on
 raw bytes and drops whole lines that contain `psk` in any case, or the value of
 `GOLIOTH_SAMPLE_PSK_ID` or `GOLIOTH_SAMPLE_PSK` when that value is at least 4 bytes long, before
 anything is written to the console or to the log file whose path the script prints. A line over
-64 KiB is replaced by a marker. A credential split across lines by the program printing it is not
-caught. The script's own messages have those values replaced with `[redacted]`, and the compiler
-runs without the two variables.
+64 KiB is replaced by a marker, and only the first 256 KiB of compiler output is shown. A
+credential split across lines by the program printing it is not caught. The script's own
+messages have those values, plain or backslash-escaped, replaced with `[redacted]`, an invalid time
+argument is not echoed, and the compiler runs without the two variables.
 
 ```sh
 tests/outage/run.py build/native_sim 30 60 100   # drop from 30 s to 60 s, stop at 100 s

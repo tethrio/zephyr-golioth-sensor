@@ -8,7 +8,7 @@ Needs GOLIOTH_SAMPLE_PSK_ID and GOLIOTH_SAMPLE_PSK in the environment, and START
 Exit status: 0 when the simulator was still running at TOTAL_S and this script stopped it;
 otherwise the simulator's own exit status (1 if it exited with 0, 128+N if signal N ended it);
 130 or 143 if this script got SIGINT or SIGTERM; 2 for bad arguments or a build, log or launch
-problem; 3 if the output could not be captured to the log file or the process group could not be
+problem; 3 if the output could not be captured to the log file or a process group could not be
 stopped.
 """
 
@@ -24,25 +24,43 @@ from pathlib import Path
 
 POLL_S = 0.2
 JOIN_LIMIT_S = 5.0
+NOTE_LIMIT_S = 2.0
 COMPILE_LIMIT_S = 60.0
 MAX_LINE = 64 * 1024
+DROPPED = b"[line over 64 KiB dropped]\n"
 CREDENTIAL_VARS = (b"GOLIOTH_SAMPLE_PSK_ID", b"GOLIOTH_SAMPLE_PSK")
 MIN_SECRET = 4
 
 secrets = []
+notes = []
 
 
 def redact(data):
     for s in secrets:
-        data = data.replace(s, b"[redacted]")
+        # Also the backslash-escaped form that repr() gives inside exception messages.
+        escaped = repr(s.decode(errors="backslashreplace"))[1:-1].encode()
+        data = data.replace(s, b"[redacted]").replace(escaped, b"[redacted]")
     return data
 
 
 def say(text):
-    """Writes a message to stderr directly, so a broken stderr is never flushed again at exit."""
+    """Queues a message for stderr; see flush_notes."""
+    notes.append(redact(text.encode(errors="replace")) + b"\n")
+
+
+def flush_notes():
+    """Writes the queued messages from a helper thread for at most NOTE_LIMIT_S, so a stderr that
+    is full and unread cannot hold the script or change its exit status."""
+    def write():
+        try:
+            write_all(2, b"".join(notes))
+        except OSError:
+            pass
     try:
-        os.write(2, redact(text.encode(errors="replace")) + b"\n")
-    except OSError:
+        t = threading.Thread(target=write, daemon=True)
+        t.start()
+        t.join(NOTE_LIMIT_S)
+    except Exception:  # noqa: BLE001 - messages are best effort; the exit status stands
         pass
 
 
@@ -59,10 +77,10 @@ def copy_filtered(src_fd, log_fd, errors):
     """Copies the simulator output to the log and the console, dropping credential lines.
 
     Works on raw bytes. A line is dropped if it contains "psk" in any case or the value of either
-    credential variable; a line longer than MAX_LINE is dropped whole. Filtering happens before
-    any write. A log write error is recorded and the pipe is still drained so the simulator never
-    blocks; a console error only stops the console copy. This thread alone writes and closes the
-    log.
+    credential variable; a line longer than MAX_LINE is replaced by a marker. Filtering happens
+    before any write. A log write error is recorded and the pipe is still drained so the
+    simulator never blocks; a console error only stops the console copy. This thread alone
+    writes and closes the log.
     """
     log_ok = True
     console_ok = True
@@ -99,11 +117,11 @@ def copy_filtered(src_fd, log_fd, errors):
                 line, pending = pending[:cut + 1], pending[cut + 1:]
                 if overlong or len(line) > MAX_LINE:
                     overlong = False
-                    emit(b"[line over 64 KiB dropped]\n")
+                    emit(DROPPED)
                 elif not secret_line(line):
                     emit(line)
         if overlong:
-            emit(b"[line over 64 KiB dropped]\n")
+            emit(DROPPED)
         elif pending and not secret_line(pending):
             emit(pending + b"\n")
     except Exception as e:  # noqa: BLE001 - any reader failure must reach the exit status
@@ -127,44 +145,101 @@ def exit_status(code):
     return code if code > 0 else 1
 
 
-def stop_group(pgid, errors):
-    """SIGKILLs the process group. Call only while its leader is not yet reaped."""
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except PermissionError as e:
-        errors.append(f"could not stop the process group: {e}")
-
-
 def exited(pid):
-    """True once the child has exited, without reaping it, so its PID stays reserved."""
+    """True once the child has exited, without reaping it, so its PID stays reserved.
+
+    Raises ChildProcessError if the child is no longer waitable."""
     return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
 
 
-def build_drop_library(here, lib, env, got_signal):
-    """Compiles drop.so in a supervised subprocess. Returns an error message or None."""
+def supervise(child, limit, got_signal, errors, name):
+    """Waits for the child to exit, for limit seconds to pass or for a signal, then kills the
+    child's process group before reaping the child, with every step bounded.
+
+    The group is signalled only after confirming the child is still unreaped (alive or a
+    zombie), so its PID, and with it the group ID, cannot have been reused. Returns "exit",
+    "deadline", "signal" or None if supervision failed (the reason is in errors).
+    """
+    began = time.monotonic()
+    why = None
     try:
-        cc = subprocess.Popen(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-o", str(lib),
-                               str(here / "drop.c"), "-ldl"], env=env, stdout=subprocess.PIPE,
+        while True:
+            if exited(child.pid):
+                why = "exit"
+                break
+            if got_signal:
+                why = "signal"
+                break
+            remaining = began + limit - time.monotonic()
+            if remaining <= 0:
+                why = "deadline"
+                break
+            time.sleep(min(remaining, POLL_S))
+    except ChildProcessError:
+        pass
+    except Exception as e:  # noqa: BLE001 - the group below must be stopped whatever happened
+        errors.append(f"supervising the {name} failed: {e}")
+    finally:
+        owned = True
+        try:
+            exited(child.pid)
+        except ChildProcessError:
+            owned = False
+            errors.append(f"the {name} was reaped outside this script (is SIGCHLD ignored?); "
+                          "its process group was not signalled")
+        if owned:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as e:
+                errors.append(f"could not stop the {name}'s process group: {e}")
+        try:
+            child.wait(timeout=JOIN_LIMIT_S)
+        except subprocess.TimeoutExpired:
+            errors.append(f"the {name} was still running {JOIN_LIMIT_S:.0f} s after SIGKILL")
+    return why
+
+
+def build_drop_library(here, work, env, got_signal):
+    """Compiles drop.so under supervision. Returns (status, message) on failure, else None."""
+    out_path = work / "cc.out"
+    try:
+        out_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    except OSError as e:
+        return 2, f"cannot create {out_path}: {e}"
+    try:
+        cc = subprocess.Popen(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-o",
+                               str(work / "drop.so"), str(here / "drop.c"), "-ldl"],
+                              env=env, stdin=subprocess.DEVNULL, stdout=out_fd,
                               stderr=subprocess.STDOUT, start_new_session=True)
     except OSError as e:
-        return f"cannot build the drop library: {e}"
-    began = time.monotonic()
-    while True:
-        try:
-            out = cc.communicate(timeout=POLL_S)[0]
-            break
-        except subprocess.TimeoutExpired:
-            if got_signal or time.monotonic() - began > COMPILE_LIMIT_S:
-                stop_group(cc.pid, [])
-                cc.wait()
-                if got_signal:
-                    return "compiler stopped"
-                return f"compiler still running after {COMPILE_LIMIT_S:.0f} s"
+        return 2, f"cannot build the drop library: {e}"
+    finally:
+        os.close(out_fd)
+    errors = []
+    why = supervise(cc, COMPILE_LIMIT_S, got_signal, errors, "compiler")
+    if errors:
+        return 3, "\n".join(errors)
+    if why == "signal":
+        return 2, "compiler stopped"
+    if why == "deadline":
+        return 2, f"compiler still running after {COMPILE_LIMIT_S:.0f} s"
     if cc.returncode != 0:
-        lines = [ln for ln in out.splitlines() if not secret_line(ln)]
-        return "cannot build the drop library:\n" + b"\n".join(lines).decode(errors="replace")
+        try:
+            with open(out_path, "rb") as f:
+                out = f.read(4 * MAX_LINE + 1)
+        except OSError:
+            out = b""
+        shown = []
+        for line in out[:4 * MAX_LINE].splitlines():
+            if len(line) > MAX_LINE:
+                shown.append(DROPPED.strip())
+            elif not secret_line(line):
+                shown.append(line)
+        if len(out) > 4 * MAX_LINE:
+            shown.append(b"[compiler output truncated]")
+        return 2, "cannot build the drop library:\n" + b"\n".join(shown).decode(errors="replace")
     return None
 
 
@@ -179,9 +254,9 @@ def setup(argv, got_signal):
         try:
             value = float(text)
         except ValueError:
-            return 2, f"{name} must be a number of seconds, got {text!r}"
+            return 2, f"{name} must be a number of seconds"
         if not math.isfinite(value) or value < 0:
-            return 2, f"{name} must be a finite, non-negative number, got {text!r}"
+            return 2, f"{name} must be a finite, non-negative number of seconds"
         values.append(value)
     start, end, total = values
     if not start < end < total:
@@ -194,11 +269,10 @@ def setup(argv, got_signal):
         work = Path(tempfile.mkdtemp(prefix="outage-"))
     except OSError as e:
         return 2, f"cannot create a work directory: {e}"
-    lib = work / "drop.so"
     plain_env = {k: v for k, v in os.environb.items() if k not in CREDENTIAL_VARS}
-    problem = build_drop_library(Path(__file__).resolve().parent, lib, plain_env, got_signal)
+    problem = build_drop_library(Path(__file__).resolve().parent, work, plain_env, got_signal)
     if problem:
-        return 2, problem
+        return problem
     log_path = work / "sim.log"
     try:
         log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
@@ -207,18 +281,11 @@ def setup(argv, got_signal):
         return 2, f"cannot open {log_path}: {e}"
     env = dict(os.environb)
     env.update({b"DROP_START_S": str(start).encode(), b"DROP_END_S": str(end).encode(),
-                b"LD_PRELOAD": bytes(lib)})
+                b"LD_PRELOAD": bytes(work / "drop.so")})
     return None, (exe, work, log_path, log_fd, env, total)
 
 
-def main(argv):
-    # SIGINT and SIGTERM only set a flag, so no step below can be cut short.
-    got_signal = []
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda signum, frame: got_signal.append(signum))
-    secrets.extend(v for v in (os.environb.get(n) for n in CREDENTIAL_VARS)
-                   if v and len(v) >= MIN_SECRET)
-
+def run(argv, got_signal):
     status, result = setup(argv, got_signal)
     if got_signal:
         say("interrupted before launch")
@@ -231,8 +298,9 @@ def main(argv):
     try:
         # The simulator writes its flash image to the working directory, so run it in work/.
         # Its own session makes it and anything it starts one process group to stop.
-        child = subprocess.Popen([str(exe)], cwd=work, env=env, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, start_new_session=True)
+        child = subprocess.Popen([str(exe)], cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 start_new_session=True)
     except OSError as e:
         os.close(log_fd)
         if got_signal:
@@ -242,40 +310,23 @@ def main(argv):
     began = time.monotonic()
     errors = []
     reader = None
-    deadline = False
     try:
         thread = threading.Thread(target=copy_filtered,
                                   args=(child.stdout.fileno(), log_fd, errors), daemon=True)
         thread.start()
         reader = thread
-        while not got_signal:
-            if exited(child.pid):
-                break
-            remaining = began + total - time.monotonic()
-            if remaining <= 0:
-                deadline = True
-                break
-            time.sleep(min(remaining, POLL_S))
-    except Exception as e:  # noqa: BLE001 - the group below must be stopped whatever happened
-        errors.append(f"supervising the simulator failed: {e}")
-    finally:
-        ran = time.monotonic() - began
-        # The leader is alive or an unreaped zombie here, so its PID, and with it the group ID,
-        # cannot be reused yet. Anything left in the group is stopped before the leader is
-        # reaped; a leader that already exited keeps its own status.
-        stop_group(child.pid, errors)
-        try:
-            child.wait(timeout=JOIN_LIMIT_S)
-        except subprocess.TimeoutExpired:
-            errors.append(f"simulator still running {JOIN_LIMIT_S:.0f} s after SIGKILL")
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"starting the output reader failed: {e}")
+    why = supervise(child, total if reader else 0, got_signal, errors, "simulator")
+    ran = time.monotonic() - began
     if reader is None:
         os.close(log_fd)
     else:
         reader.join(JOIN_LIMIT_S)
         if reader.is_alive():
             errors.append(f"output still open, or the log or console blocked, "
-                          f"{JOIN_LIMIT_S:.0f} s after the simulator stopped; a process outside "
-                          "its group may hold the output")
+                          f"{JOIN_LIMIT_S:.0f} s after the simulator stopped; the log may be "
+                          "incomplete and a process outside its group may hold the output")
 
     say(f"log (credential lines removed): {log_path}")
     for e in list(errors):
@@ -283,14 +334,32 @@ def main(argv):
     if got_signal:
         say("interrupted")
         return 128 + got_signal[0]
-    if errors or child.returncode is None:
+    if errors or why is None or child.returncode is None:
         return 3
     status = child.returncode
-    if deadline and status == -signal.SIGKILL:
+    if why == "deadline" and status == -signal.SIGKILL:
         # Stopped at TOTAL_S. An outside SIGKILL landing at the same moment looks the same.
         return 0
     say(f"simulator exited on its own after {ran:.1f} s with status {status}")
     return exit_status(status)
+
+
+def main(argv):
+    # SIGINT and SIGTERM only set a flag, so no step can be cut short. SIGCHLD goes back to its
+    # default in case it was inherited as ignored, which would make Linux reap children itself.
+    got_signal = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda signum, frame: got_signal.append(signum))
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    secrets.extend(v for v in (os.environb.get(n) for n in CREDENTIAL_VARS)
+                   if v and len(v) >= MIN_SECRET)
+    try:
+        return run(argv, got_signal)
+    except Exception as e:  # noqa: BLE001 - report, never a traceback
+        say(f"unexpected failure: {e}")
+        return 3
+    finally:
+        flush_notes()
 
 
 if __name__ == "__main__":
