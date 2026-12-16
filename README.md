@@ -144,13 +144,16 @@ The credential filter covers the simulator's output and the compiler's error out
 raw bytes and drops whole lines that contain `psk` in any case, or the value of
 `GOLIOTH_SAMPLE_PSK_ID` or `GOLIOTH_SAMPLE_PSK` when that value is at least 4 bytes long, before
 anything is written to the console or to the log file whose path the script prints. A line over
-64 KiB is replaced by a marker. The compiler's raw output goes to a private temporary file that
-is unlinked as soon as it is created, so no named copy is ever left; its space is freed when
-the compiler finishes, and it is not size-limited while the compiler runs. On failure, at most
-the first 256 KiB is shown, filtered and ending at the last whole line. A
-credential split across lines by the program printing it is not caught. The script's own
-messages have those values, plain or backslash-escaped, replaced with `[redacted]`, an invalid time
-argument is not echoed, and the compiler runs without the two variables.
+64 KiB is replaced by a marker. A credential split across lines by the program printing it is
+not caught.
+
+The compiler runs without the two variables. Its raw output goes to a private temporary file
+that is unlinked as soon as it is created, so no named copy is ever left; the space is freed when
+the compiler finishes and is not size-limited while it runs. If the build fails, the filtered
+output is shown up to the last whole line within the first 256 KiB.
+
+The script's own messages have the credential values, plain or backslash-escaped, replaced with
+`[redacted]`. An invalid time argument is not echoed.
 
 ```sh
 tests/outage/run.py build/native_sim 30 60 100   # drop from 30 s to 60 s, stop at 100 s
